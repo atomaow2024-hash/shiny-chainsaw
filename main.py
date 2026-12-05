@@ -1,7 +1,7 @@
 
 import os
-import sqlite3
 import random
+import threading
 import telebot
 from telebot import types
 
@@ -13,858 +13,782 @@ TOKEN = os.getenv("BOT_TOKEN")
 OWNER_ID = 7320213682
 
 if not TOKEN:
-    raise ValueError("BOT_TOKEN kiritilmagan!")
+    raise ValueError("BOT_TOKEN topilmadi! Hostingda BOT_TOKEN ni sozlang.")
 
 bot = telebot.TeleBot(TOKEN)
 
-db = sqlite3.connect("bot.db", check_same_thread=False)
-cursor = db.cursor()
-
-cursor.execute("""
-CREATE TABLE IF NOT EXISTS users (
-    user_id INTEGER PRIMARY KEY,
-    username TEXT,
-    first_name TEXT,
-    bon INTEGER DEFAULT 0
-)
-""")
-
-cursor.execute("""
-CREATE TABLE IF NOT EXISTS gifts (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    name TEXT NOT NULL,
-    description TEXT
-)
-""")
-
-cursor.execute("""
-CREATE TABLE IF NOT EXISTS user_gifts (
-    user_id INTEGER,
-    gift_id INTEGER,
-    quantity INTEGER DEFAULT 0,
-    PRIMARY KEY(user_id, gift_id)
-)
-""")
-
-cursor.execute("""
-CREATE TABLE IF NOT EXISTS players (
-    chat_id INTEGER,
-    user_id INTEGER,
-    username TEXT,
-    PRIMARY KEY(chat_id, user_id)
-)
-""")
-
-db.commit()
+mafia_games = {}
+lock = threading.RLock()
 
 
 # =========================
 # YORDAMCHI FUNKSIYALAR
 # =========================
 
-def register_user(user):
-    cursor.execute("""
-    INSERT OR IGNORE INTO users
-    (user_id, username, first_name, bon)
-    VALUES (?, ?, ?, 0)
-    """, (
-        user.id,
-        user.username or "",
-        user.first_name or ""
-    ))
-
-    cursor.execute("""
-    UPDATE users
-    SET username=?, first_name=?
-    WHERE user_id=?
-    """, (
-        user.username or "",
-        user.first_name or "",
-        user.id
-    ))
-
-    db.commit()
+def alive_players(game):
+    return {
+        uid: player
+        for uid, player in game["players"].items()
+        if player["alive"]
+    }
 
 
-def is_owner(user_id):
-    return user_id == OWNER_ID
+def player_count(game):
+    return len(alive_players(game))
 
 
-def get_balance(user_id):
-    cursor.execute(
-        "SELECT bon FROM users WHERE user_id=?",
-        (user_id,)
+def get_name(user):
+    return user.first_name or user.username or str(user.id)
+
+
+def cancel_game(chat_id, reason):
+    game = mafia_games.get(chat_id)
+    if not game:
+        return
+
+    game["status"] = "finished"
+    bot.send_message(chat_id, f"❌ O‘yin bekor qilindi.\n{reason}")
+
+
+def check_winner(chat_id):
+    game = mafia_games.get(chat_id)
+    if not game or game["status"] == "finished":
+        return True
+
+    alive = alive_players(game)
+    mafia_count = sum(
+        1 for p in alive.values() if p["role"] == "mafia"
     )
-    result = cursor.fetchone()
-    return result[0] if result else 0
+    other_count = len(alive) - mafia_count
+
+    if mafia_count == 0:
+        game["status"] = "finished"
+        bot.send_message(
+            chat_id,
+            "🏆 **TINCH AHOLI G‘ALABA QOZONDI!**\n"
+            "Barcha mafiyalar topildi!",
+            parse_mode="Markdown"
+        )
+        return True
+
+    if mafia_count >= other_count:
+        game["status"] = "finished"
+        bot.send_message(
+            chat_id,
+            "🔪 **MAFIYA G‘ALABA QOZONDI!**\n"
+            "Mafiya shaharni egalladi!",
+            parse_mode="Markdown"
+        )
+        return True
+
+    return False
 
 
-def main_menu(user_id):
-    markup = types.ReplyKeyboardMarkup(
-        resize_keyboard=True
-    )
+def show_players(chat_id):
+    game = mafia_games.get(chat_id)
+    if not game:
+        return
 
-    markup.row("👤 Profil", "💰 BON balans")
-    markup.row("🎁 Sovg'alarim", "🏆 Reyting")
+    names = [
+        f"• {p['name']}"
+        for p in game["players"].values()
+    ]
 
-    if is_owner(user_id):
-        markup.row("👑 Egalar paneli")
+    text = "👥 **O‘YINCHILAR:**\n\n"
+    text += "\n".join(names) if names else "Hozircha hech kim yo‘q."
+    text += f"\n\nJami: {len(names)}"
 
-    return markup
-
-
-def owner_menu():
-    markup = types.ReplyKeyboardMarkup(
-        resize_keyboard=True
-    )
-
-    markup.row("👥 O'yinchilar soni")
-    markup.row("➕ BON qo'shish", "➖ BON ayirish")
-    markup.row("🎁 Sovg'alar boshqaruvi")
-    markup.row("📢 Xabar yuborish")
-    markup.row("🏆 Reyting")
-    markup.row("⬅️ Asosiy menyu")
-
-    return markup
-
-
-def gift_menu():
-    markup = types.ReplyKeyboardMarkup(
-        resize_keyboard=True
-    )
-
-    markup.row("➕ Sovg'a yaratish")
-    markup.row("📦 Sovg'alar ro'yxati")
-    markup.row("👤 Sovg'a berish")
-    markup.row("🗑 Sovg'ani o'chirish")
-    markup.row("⬅️ Egalar paneli")
-
-    return markup
+    bot.send_message(chat_id, text, parse_mode="Markdown")
 
 
 # =========================
-# START
+# START VA MENYU
 # =========================
 
 @bot.message_handler(commands=["start"])
 def start(message):
-    register_user(message.from_user)
-
     bot.send_message(
         message.chat.id,
-        "🎡 BON BOTGA XUSH KELIBSIZ!\n\n"
-        "👤 Profilingizni ko'ring.\n"
-        "💰 BON balansingizni tekshiring.\n"
-        "🎁 Sovg'alaringizni ko'ring.",
-        reply_markup=main_menu(message.from_user.id)
+        "🎭 **MAFIYA BOTIGA XUSH KELIBSIZ!**\n\n"
+        "O‘yinda qatnashish uchun botni ishga tushirib qo‘ying.\n"
+        "O‘yin guruhda o‘tkaziladi.\n\n"
+        "Guruhda /mafiya buyrug‘ini yozing.",
+        parse_mode="Markdown"
     )
 
 
 # =========================
-# PROFIL
+# GURUHDA O‘YIN OCHISH
 # =========================
 
-@bot.message_handler(func=lambda m: m.text == "👤 Profil")
-def profile(message):
-    register_user(message.from_user)
+def lobby_keyboard(chat_id):
+    markup = types.InlineKeyboardMarkup(row_width=2)
 
-    bon = get_balance(message.from_user.id)
-
-    cursor.execute("""
-    SELECT SUM(quantity)
-    FROM user_gifts
-    WHERE user_id=?
-    """, (message.from_user.id,))
-
-    result = cursor.fetchone()
-    gifts_count = result[0] or 0
-
-    bot.send_message(
-        message.chat.id,
-        f"👤 PROFIL\n\n"
-        f"Ism: {message.from_user.first_name}\n"
-        f"ID: {message.from_user.id}\n"
-        f"🎁 Sovg'alar: {gifts_count}\n"
-        f"💰 BON: {bon:,}"
+    markup.add(
+        types.InlineKeyboardButton(
+            "👥 Qo‘shilish",
+            callback_data=f"mj:{chat_id}"
+        ),
+        types.InlineKeyboardButton(
+            "▶️ START",
+            callback_data=f"ms:{chat_id}"
+        )
     )
 
-
-# =========================
-# BON BALANS
-# =========================
-
-@bot.message_handler(func=lambda m: m.text == "💰 BON balans")
-def balance(message):
-    register_user(message.from_user)
-
-    bot.send_message(
-        message.chat.id,
-        f"💰 Sizning balansingiz: "
-        f"{get_balance(message.from_user.id):,} BON"
+    markup.add(
+        types.InlineKeyboardButton(
+            "📋 O‘yinchilar",
+            callback_data=f"ml:{chat_id}"
+        )
     )
 
+    return markup
 
-# =========================
-# SOVG'ALARIM
-# =========================
 
-@bot.message_handler(func=lambda m: m.text == "🎁 Sovg'alarim")
-def my_gifts(message):
-    register_user(message.from_user)
+@bot.message_handler(commands=["mafiya"])
+def create_game(message):
+    chat_id = message.chat.id
 
-    cursor.execute("""
-    SELECT gifts.name, user_gifts.quantity,
-           gifts.description
-    FROM user_gifts
-    JOIN gifts ON gifts.id=user_gifts.gift_id
-    WHERE user_gifts.user_id=?
-    AND user_gifts.quantity > 0
-    """, (message.from_user.id,))
-
-    gifts = cursor.fetchall()
-
-    if not gifts:
-        bot.send_message(
-            message.chat.id,
-            "🎁 Sizda hozircha sovg'alar yo'q."
+    if message.chat.type not in ["group", "supergroup"]:
+        bot.reply_to(
+            message,
+            "❌ Mafiya faqat guruhda o‘ynaladi."
         )
         return
 
-    text = "🎁 SIZNING SOVG'ALARINGIZ\n\n"
+    with lock:
+        old_game = mafia_games.get(chat_id)
 
-    for name, quantity, description in gifts:
-        text += f"🎁 {name}\n"
-        text += f"📦 Miqdori: {quantity}\n"
-        if description:
-            text += f"ℹ️ {description}\n"
-        text += "\n"
-
-    bot.send_message(message.chat.id, text)
-
-
-# =========================
-# REYTING
-# =========================
-
-def show_rating(chat_id, viewer_id):
-    cursor.execute("""
-    SELECT first_name, bon
-    FROM users
-    ORDER BY bon DESC
-    LIMIT 10
-    """)
-
-    users = cursor.fetchall()
-
-    text = "🏆 TOP 10 O'YINCHILAR\n\n"
-
-    for i, user in enumerate(users, 1):
-        if is_owner(viewer_id):
-            text += f"{i}. {user[0]} — {user[1]:,} BON\n"
-        else:
-            text += f"{i}. {user[0]}\n"
-
-    bot.send_message(chat_id, text)
-
-
-@bot.message_handler(func=lambda m: m.text == "🏆 Reyting")
-def rating(message):
-    show_rating(
-        message.chat.id,
-        message.from_user.id
-    )
-
-
-# =========================
-# EGALAR PANELI
-# =========================
-
-@bot.message_handler(func=lambda m: m.text == "👑 Egalar paneli")
-def owner_panel(message):
-    if not is_owner(message.from_user.id):
-        return
-
-    bot.send_message(
-        message.chat.id,
-        "👑 EGALAR PANELI",
-        reply_markup=owner_menu()
-    )
-
-
-# =========================
-# O'YINCHILAR SONI
-# =========================
-
-@bot.message_handler(func=lambda m: m.text == "👥 O'yinchilar soni")
-def players_count(message):
-    if not is_owner(message.from_user.id):
-        return
-
-    cursor.execute("SELECT COUNT(*) FROM users")
-    count = cursor.fetchone()[0]
-
-    bot.send_message(
-        message.chat.id,
-        f"👥 Jami o'yinchilar: {count}"
-    )
-
-
-# =========================
-# BON QO'SHISH
-# =========================
-
-@bot.message_handler(func=lambda m: m.text == "➕ BON qo'shish")
-def add_start(message):
-    if not is_owner(message.from_user.id):
-        return
-
-    msg = bot.send_message(
-        message.chat.id,
-        "ID va BON miqdorini yuboring:\n\n"
-        "123456789 1000"
-    )
-    bot.register_next_step_handler(msg, add_bon)
-
-
-def add_bon(message):
-    if not is_owner(message.from_user.id):
-        return
-
-    try:
-        user_id, amount = map(int, message.text.split())
-
-        if amount <= 0:
-            raise ValueError
-
-        cursor.execute(
-            "UPDATE users SET bon=bon+? WHERE user_id=?",
-            (amount, user_id)
-        )
-
-        if cursor.rowcount == 0:
-            bot.send_message(
-                message.chat.id,
-                "❌ Foydalanuvchi topilmadi."
+        if old_game and old_game["status"] != "finished":
+            bot.reply_to(
+                message,
+                "⚠️ Bu guruhda o‘yin allaqachon mavjud."
             )
             return
 
-        db.commit()
+        mafia_games[chat_id] = {
+            "status": "waiting",
+            "players": {},
+            "night_actions": {},
+            "votes": {},
+            "round": 0
+        }
 
-        bot.send_message(
-            message.chat.id,
-            f"✅ {amount:,} BON qo'shildi."
+    bot.send_message(
+        chat_id,
+        "🎭 **MAFIYA O‘YINI**\n\n"
+        "👥 O‘yinga qo‘shilish uchun tugmani bosing.\n"
+        "▶️ START tugmasini guruhdagi istalgan odam bosishi mumkin.\n\n"
+        "⏳ START bosilgach, 30 soniya kutamiz.\n"
+        "❗ Kamida 3 kishi bo‘lmasa, o‘yin bekor qilinadi.",
+        reply_markup=lobby_keyboard(chat_id),
+        parse_mode="Markdown"
+    )
+
+
+# =========================
+# O‘YINGA QO‘SHILISH
+# =========================
+
+@bot.callback_query_handler(
+    func=lambda c: c.data.startswith("mj:")
+)
+def join_game(call):
+    chat_id = int(call.data.split(":")[1])
+    game = mafia_games.get(chat_id)
+
+    if not game or game["status"] not in ["waiting", "countdown"]:
+        bot.answer_callback_query(
+            call.id,
+            "O‘yinga qo‘shilish yopilgan!"
         )
+        return
+
+    user = call.from_user
+
+    if user.id in game["players"]:
+        bot.answer_callback_query(
+            call.id,
+            "Siz allaqachon o‘yindasiz!"
+        )
+        return
+
+    game["players"][user.id] = {
+        "name": get_name(user),
+        "role": None,
+        "alive": True
+    }
+
+    bot.answer_callback_query(
+        call.id,
+        "O‘yinga qo‘shildingiz! 🎭"
+    )
+
+    bot.send_message(
+        chat_id,
+        f"👤 {get_name(user)} o‘yinga qo‘shildi!\n"
+        f"👥 O‘yinchilar: {len(game['players'])}"
+    )
+
+
+@bot.callback_query_handler(
+    func=lambda c: c.data.startswith("ml:")
+)
+def list_players(call):
+    chat_id = int(call.data.split(":")[1])
+    game = mafia_games.get(chat_id)
+
+    if not game:
+        bot.answer_callback_query(call.id, "O‘yin topilmadi.")
+        return
+
+    names = "\n".join(
+        f"• {p['name']}"
+        for p in game["players"].values()
+    )
+
+    bot.answer_callback_query(call.id, "Ro‘yxat yuborildi.")
+
+    bot.send_message(
+        chat_id,
+        "👥 **O‘YINCHILAR:**\n\n" +
+        (names or "Hozircha hech kim yo‘q."),
+        parse_mode="Markdown"
+    )
+
+
+# =========================
+# START BOSILISHI
+# =========================
+
+@bot.callback_query_handler(
+    func=lambda c: c.data.startswith("ms:")
+)
+def start_countdown(call):
+    chat_id = int(call.data.split(":")[1])
+    game = mafia_games.get(chat_id)
+
+    if not game or game["status"] != "waiting":
+        bot.answer_callback_query(
+            call.id,
+            "START bosilgan yoki o‘yin mavjud emas!"
+        )
+        return
+
+    game["status"] = "countdown"
+
+    bot.answer_callback_query(
+        call.id,
+        "30 soniyalik sanoq boshlandi!"
+    )
+
+    bot.send_message(
+        chat_id,
+        "▶️ **START BOSILDI!**\n\n"
+        "⏳ 30 soniya vaqt berildi.\n"
+        "Shu vaqt ichida o‘yinchilar qo‘shilishi mumkin.\n"
+        "Vaqt tugagach, kamida 3 kishi bo‘lsa o‘yin boshlanadi.",
+        parse_mode="Markdown"
+    )
+
+    timer = threading.Timer(
+        30,
+        begin_game,
+        args=[chat_id]
+    )
+    timer.daemon = True
+    timer.start()
+
+
+# =========================
+# ROLLARNI BERISH
+# =========================
+
+def begin_game(chat_id):
+    game = mafia_games.get(chat_id)
+
+    if not game or game["status"] != "countdown":
+        return
+
+    players = list(game["players"].items())
+
+    if len(players) < 3:
+        cancel_game(
+            chat_id,
+            "30 soniyada kamida 3 kishi yig‘ilmadi."
+        )
+        return
+
+    random.shuffle(players)
+
+    roles = ["mafia"]
+
+    if len(players) >= 3:
+        roles.append("doctor")
+
+    if len(players) >= 5:
+        roles.append("detective")
+
+    while len(roles) < len(players):
+        roles.append("citizen")
+
+    random.shuffle(roles)
+
+    for (uid, player), role in zip(players, roles):
+        player["role"] = role
+        player["alive"] = True
+
+    # Rollarni shaxsiy chatga yuborish
+    try:
+        for uid, player in players:
+            role = player["role"]
+
+            role_names = {
+                "mafia": "🔪 MAFIYA",
+                "doctor": "🩺 DOKTOR",
+                "detective": "🕵️ KOMISSAR",
+                "citizen": "👨‍🌾 TINCH AHOLI"
+            }
+
+            bot.send_message(
+                uid,
+                "🎭 **SIZNING ROLINGIZ:**\n\n"
+                f"{role_names[role]}\n\n"
+                "O‘yin guruhda davom etadi.",
+                parse_mode="Markdown"
+            )
+
+    except Exception:
+        game["status"] = "finished"
+        bot.send_message(
+            chat_id,
+            "❌ O‘yin boshlanmadi!\n\n"
+            "Sabab: ayrim o‘yinchilarga shaxsiy xabar yuborilmadi.\n"
+            "Hamma o‘yinchi avval botga /start yozishi kerak."
+        )
+        return
+
+    game["status"] = "playing"
+
+    bot.send_message(
+        chat_id,
+        f"🎭 **O‘YIN BOSHLANDI!**\n\n"
+        f"👥 O‘yinchilar: {len(players)}\n"
+        "🔒 Rollar shaxsiy xabarda yuborildi.\n\n"
+        "🌙 Birinchi tun boshlandi!",
+        parse_mode="Markdown"
+    )
+
+    start_night(chat_id)
+
+
+# =========================
+# TUN BOSQICHI
+# =========================
+
+def start_night(chat_id):
+    game = mafia_games.get(chat_id)
+
+    if not game or game["status"] != "playing":
+        return
+
+    if check_winner(chat_id):
+        return
+
+    game["round"] += 1
+    game["phase"] = "night"
+    game["night_actions"] = {}
+
+    alive = alive_players(game)
+
+    bot.send_message(
+        chat_id,
+        f"🌙 **{game['round']}-TUN BOSHLANDI!**\n\n"
+        "Har bir rol o‘z vazifasini shaxsiy chatda bajaradi.",
+        parse_mode="Markdown"
+    )
+
+    for uid, player in alive.items():
+        role = player["role"]
+
+        if role not in ["mafia", "doctor", "detective"]:
+            continue
+
+        markup = types.InlineKeyboardMarkup(row_width=2)
+
+        for target_id, target in alive.items():
+            if target_id == uid:
+                continue
+
+            markup.add(
+                types.InlineKeyboardButton(
+                    target["name"],
+                    callback_data=f"na:{chat_id}:{target_id}"
+                )
+            )
+
+        instructions = {
+            "mafia": "🔪 Kimni o‘yindan chiqarishni tanlang:",
+            "doctor": "🩺 Kimni himoya qilmoqchisiz?",
+            "detective": "🕵️ Kimni tekshirmoqchisiz?"
+        }
 
         try:
             bot.send_message(
-                user_id,
-                f"💰 Sizga {amount:,} BON qo'shildi!"
+                uid,
+                instructions[role],
+                reply_markup=markup
             )
         except Exception:
             pass
 
-    except Exception:
-        bot.send_message(
-            message.chat.id,
-            "❌ Format noto'g'ri!"
-        )
-
-
-# =========================
-# BON AYIRISH
-# =========================
-
-@bot.message_handler(func=lambda m: m.text == "➖ BON ayirish")
-def subtract_start(message):
-    if not is_owner(message.from_user.id):
-        return
-
-    msg = bot.send_message(
-        message.chat.id,
-        "ID va miqdorni yuboring:\n\n"
-        "123456789 500"
+    timer = threading.Timer(
+        45,
+        resolve_night,
+        args=[chat_id]
     )
-    bot.register_next_step_handler(msg, subtract_bon)
+    timer.daemon = True
+    timer.start()
 
 
-def subtract_bon(message):
-    if not is_owner(message.from_user.id):
-        return
-
-    try:
-        user_id, amount = map(int, message.text.split())
-
-        if amount <= 0:
-            raise ValueError
-
-        cursor.execute("""
-        UPDATE users
-        SET bon=bon-?
-        WHERE user_id=? AND bon>=?
-        """, (amount, user_id, amount))
-
-        if cursor.rowcount == 0:
-            bot.send_message(
-                message.chat.id,
-                "❌ Foydalanuvchi topilmadi yoki BON yetarli emas."
-            )
-            return
-
-        db.commit()
-
-        bot.send_message(
-            message.chat.id,
-            f"✅ {amount:,} BON ayirildi."
-        )
-
-    except Exception:
-        bot.send_message(
-            message.chat.id,
-            "❌ Format noto'g'ri!"
-        )
-
-
-# =========================
-# SOVG'ALAR BOSHQARUVI
-# =========================
-
-@bot.message_handler(
-    func=lambda m: m.text == "🎁 Sovg'alar boshqaruvi"
+@bot.callback_query_handler(
+    func=lambda c: c.data.startswith("na:")
 )
-def gift_admin(message):
-    if not is_owner(message.from_user.id):
+def night_action(call):
+    parts = call.data.split(":")
+    chat_id = int(parts[1])
+    target_id = int(parts[2])
+
+    game = mafia_games.get(chat_id)
+
+    if not game or game.get("phase") != "night":
+        bot.answer_callback_query(
+            call.id,
+            "Tun tugagan!"
+        )
         return
+
+    uid = call.from_user.id
+    player = game["players"].get(uid)
+
+    if not player or not player["alive"]:
+        bot.answer_callback_query(
+            call.id,
+            "Siz o‘yinda faol emassiz!"
+        )
+        return
+
+    if player["role"] not in ["mafia", "doctor", "detective"]:
+        bot.answer_callback_query(
+            call.id,
+            "Sizda tungi vazifa yo‘q."
+        )
+        return
+
+    target = game["players"].get(target_id)
+
+    if not target or not target["alive"] or target_id == uid:
+        bot.answer_callback_query(
+            call.id,
+            "Bu o‘yinchini tanlab bo‘lmaydi."
+        )
+        return
+
+    game["night_actions"][player["role"]] = target_id
+
+    bot.answer_callback_query(
+        call.id,
+        "Tanlovingiz qabul qilindi! ✅"
+    )
 
     bot.send_message(
-        message.chat.id,
-        "🎁 SOVG'ALAR BOSHQARUVI",
-        reply_markup=gift_menu()
+        uid,
+        "✅ Tanlovingiz qabul qilindi. Kuting."
     )
 
 
-# SOVG'A YARATISH
+# =========================
+# TUN NATIJASI
+# =========================
 
-@bot.message_handler(
-    func=lambda m: m.text == "➕ Sovg'a yaratish"
-)
-def create_gift_start(message):
-    if not is_owner(message.from_user.id):
+def resolve_night(chat_id):
+    game = mafia_games.get(chat_id)
+
+    if not game or game.get("phase") != "night":
         return
 
-    msg = bot.send_message(
-        message.chat.id,
-        "🎁 Yangi sovg'aning nomini yozing:"
-    )
-    bot.register_next_step_handler(msg, create_gift_name)
+    actions = game["night_actions"]
 
+    victim_id = actions.get("mafia")
+    protected_id = actions.get("doctor")
+    detective_id = actions.get("detective")
 
-def create_gift_name(message):
-    if not is_owner(message.from_user.id):
-        return
-
-    name = message.text.strip()
-
-    if not name or len(name) > 60:
-        bot.send_message(
-            message.chat.id,
-            "❌ Nom 1-60 belgi orasida bo'lsin."
-        )
-        return
-
-    msg = bot.send_message(
-        message.chat.id,
-        "ℹ️ Sovg'a haqida qisqacha ma'lumot yozing.\n"
-        "Tavsif kerak bo'lmasa - belgisi yuboring."
-    )
-
-    bot.register_next_step_handler(
-        msg,
-        create_gift_description,
-        name
-    )
-
-
-def create_gift_description(message, name):
-    if not is_owner(message.from_user.id):
-        return
-
-    description = message.text.strip()
-
-    if description == "-":
-        description = ""
-
-    cursor.execute(
-        "INSERT INTO gifts (name, description) VALUES (?, ?)",
-        (name, description)
-    )
-
-    db.commit()
-
-    gift_id = cursor.lastrowid
-
-    bot.send_message(
-        message.chat.id,
-        f"✅ SOVG'A YARATILDI!\n\n"
-        f"🆔 ID: {gift_id}\n"
-        f"🎁 Nomi: {name}\n"
-        f"ℹ️ Tavsif: {description or 'Yo‘q'}"
-    )
-
-
-# SOVG'ALAR RO'YXATI
-
-@bot.message_handler(
-    func=lambda m: m.text == "📦 Sovg'alar ro'yxati"
-)
-def gifts_list(message):
-    if not is_owner(message.from_user.id):
-        return
-
-    cursor.execute(
-        "SELECT id, name, description FROM gifts ORDER BY id"
-    )
-
-    gifts = cursor.fetchall()
-
-    if not gifts:
-        bot.send_message(
-            message.chat.id,
-            "📦 Hozircha sovg'alar yaratilmagan."
-        )
-        return
-
-    text = "📦 SOVG'ALAR RO'YXATI\n\n"
-
-    for gift_id, name, description in gifts:
-        text += f"🆔 ID: {gift_id}\n"
-        text += f"🎁 {name}\n"
-        if description:
-            text += f"ℹ️ {description}\n"
-        text += "\n"
-
-    bot.send_message(message.chat.id, text)
-
-
-# SOVG'A BERISH
-
-@bot.message_handler(
-    func=lambda m: m.text == "👤 Sovg'a berish"
-)
-def give_gift_start(message):
-    if not is_owner(message.from_user.id):
-        return
-
-    msg = bot.send_message(
-        message.chat.id,
-        "ID, sovg'a ID va miqdorini yuboring.\n\n"
-        "Masalan:\n"
-        "123456789 2 1\n\n"
-        "Bu: 123456789 ID ga 2-ID sovg'adan 1 dona."
-    )
-
-    bot.register_next_step_handler(msg, give_gift)
-
-
-def give_gift(message):
-    if not is_owner(message.from_user.id):
-        return
-
-    try:
-        user_id, gift_id, quantity = map(
-            int, message.text.split()
-        )
-
-        if quantity <= 0:
-            raise ValueError
-
-        cursor.execute(
-            "SELECT name FROM gifts WHERE id=?",
-            (gift_id,)
-        )
-        gift = cursor.fetchone()
-
-        if not gift:
-            bot.send_message(
-                message.chat.id,
-                "❌ Bunday sovg'a mavjud emas."
+    if detective_id:
+        detective = game["players"].get(
+            next(
+                (
+                    uid for uid, p in game["players"].items()
+                    if p["role"] == "detective" and p["alive"]
+                ),
+                None
             )
-            return
-
-        cursor.execute(
-            "SELECT user_id FROM users WHERE user_id=?",
-            (user_id,)
         )
 
-        if not cursor.fetchone():
-            bot.send_message(
-                message.chat.id,
-                "❌ Foydalanuvchi botda ro'yxatdan o'tmagan."
+        target = game["players"].get(detective_id)
+
+        if detective and target:
+            # Komissar natijasi unga shaxsiy yuboriladi
+            detective_uid = next(
+                uid for uid, p in game["players"].items()
+                if p["role"] == "detective" and p["alive"]
             )
-            return
 
-        cursor.execute("""
-        INSERT INTO user_gifts (user_id, gift_id, quantity)
-        VALUES (?, ?, ?)
-        ON CONFLICT(user_id, gift_id)
-        DO UPDATE SET quantity=quantity+excluded.quantity
-        """, (user_id, gift_id, quantity))
-
-        db.commit()
-
-        bot.send_message(
-            message.chat.id,
-            f"✅ SOVG'A BERILDI!\n\n"
-            f"👤 ID: {user_id}\n"
-            f"🎁 {gift[0]}\n"
-            f"📦 Miqdor: {quantity}"
-        )
-
-        try:
-            bot.send_message(
-                user_id,
-                f"🎁 SIZGA SOVG'A BERILDI!\n\n"
-                f"🎁 {gift[0]}\n"
-                f"📦 Miqdor: {quantity}\n\n"
-                f"Profilingizdan tekshiring."
+            result = (
+                "🔪 Bu o‘yinchi MAFIYA!"
+                if target["role"] == "mafia"
+                else "✅ Bu o‘yinchi MAFIYA EMAS."
             )
-        except Exception:
-            pass
 
-    except Exception:
-        bot.send_message(
-            message.chat.id,
-            "❌ Format noto'g'ri!"
-        )
+            try:
+                bot.send_message(detective_uid, result)
+            except Exception:
+                pass
 
+    if victim_id and victim_id != protected_id:
+        victim = game["players"].get(victim_id)
 
-# SOVG'A O'CHIRISH
+        if victim and victim["alive"]:
+            victim["alive"] = False
 
-@bot.message_handler(
-    func=lambda m: m.text == "🗑 Sovg'ani o'chirish"
-)
-def delete_gift_start(message):
-    if not is_owner(message.from_user.id):
-        return
-
-    msg = bot.send_message(
-        message.chat.id,
-        "O'chirmoqchi bo'lgan sovg'a ID sini yuboring:"
-    )
-
-    bot.register_next_step_handler(msg, delete_gift)
-
-
-def delete_gift(message):
-    if not is_owner(message.from_user.id):
-        return
-
-    try:
-        gift_id = int(message.text)
-
-        cursor.execute(
-            "DELETE FROM gifts WHERE id=?",
-            (gift_id,)
-        )
-
-        if cursor.rowcount == 0:
             bot.send_message(
-                message.chat.id,
-                "❌ Sovg'a topilmadi."
+                chat_id,
+                f"🌅 Tong otdi!\n\n"
+                f"❌ {victim['name']} o‘yindan chiqdi."
             )
-            return
-
-        cursor.execute(
-            "DELETE FROM user_gifts WHERE gift_id=?",
-            (gift_id,)
-        )
-
-        db.commit()
-
-        bot.send_message(
-            message.chat.id,
-            "🗑 Sovg'a o'chirildi."
-        )
-
-    except Exception:
-        bot.send_message(
-            message.chat.id,
-            "❌ ID noto'g'ri."
-        )
-
-
-# =========================
-# BARCHAGA XABAR
-# =========================
-
-@bot.message_handler(
-    func=lambda m: m.text == "📢 Xabar yuborish"
-)
-def broadcast_start(message):
-    if not is_owner(message.from_user.id):
-        return
-
-    msg = bot.send_message(
-        message.chat.id,
-        "📢 Yuboriladigan xabarni yozing:"
-    )
-
-    bot.register_next_step_handler(msg, broadcast)
-
-
-def broadcast(message):
-    if not is_owner(message.from_user.id):
-        return
-
-    cursor.execute("SELECT user_id FROM users")
-    users = cursor.fetchall()
-
-    sent = 0
-
-    for user in users:
-        try:
-            bot.send_message(user[0], message.text)
-            sent += 1
-        except Exception:
-            pass
-
-    bot.send_message(
-        message.chat.id,
-        f"✅ {sent} ta foydalanuvchiga xabar yuborildi."
-    )
-
-
-# =========================
-# MENYU ORQAGA
-# =========================
-
-@bot.message_handler(
-    func=lambda m: m.text == "⬅️ Egalar paneli"
-)
-def back_owner(message):
-    if not is_owner(message.from_user.id):
-        return
-
-    bot.send_message(
-        message.chat.id,
-        "👑 Egalar paneli",
-        reply_markup=owner_menu()
-    )
-
-
-@bot.message_handler(
-    func=lambda m: m.text == "⬅️ Asosiy menyu"
-)
-def back_main(message):
-    bot.send_message(
-        message.chat.id,
-        "🏠 Asosiy menyu",
-        reply_markup=main_menu(message.from_user.id)
-    )
-
-
-# =========================
-# SHISHA O'YINI
-# =========================
-
-@bot.message_handler(commands=["join"])
-def join_game(message):
-    register_user(message.from_user)
-
-    cursor.execute("""
-    INSERT OR IGNORE INTO players
-    (chat_id, user_id, username)
-    VALUES (?, ?, ?)
-    """, (
-        message.chat.id,
-        message.from_user.id,
-        message.from_user.first_name
-    ))
-
-    db.commit()
-
-    if cursor.rowcount == 0:
-        bot.reply_to(message, "Siz allaqachon o'yindasiz!")
     else:
-        bot.reply_to(
-            message,
-            f"🎡 {message.from_user.first_name} o'yinga qo'shildi!"
+        bot.send_message(
+            chat_id,
+            "🌅 Tong otdi!\n\n"
+            "Bu tun hech kim o‘yindan chiqmadi."
         )
 
-
-@bot.message_handler(commands=["players"])
-def show_players(message):
-    cursor.execute(
-        "SELECT username FROM players WHERE chat_id=?",
-        (message.chat.id,)
-    )
-
-    players = cursor.fetchall()
-
-    if not players:
-        bot.reply_to(message, "Hozircha o'yinchilar yo'q.")
+    if check_winner(chat_id):
         return
 
-    text = "🎡 O'YINCHILAR\n\n"
-
-    for i, player in enumerate(players, 1):
-        text += f"{i}. {player[0]}\n"
-
-    bot.reply_to(message, text)
+    start_day(chat_id)
 
 
-@bot.message_handler(commands=["spin"])
-def spin(message):
-    cursor.execute(
-        "SELECT username FROM players WHERE chat_id=?",
-        (message.chat.id,)
+# =========================
+# KUNDUZGI OVOZ BERISH
+# =========================
+
+def start_day(chat_id):
+    game = mafia_games.get(chat_id)
+
+    if not game or game["status"] != "playing":
+        return
+
+    game["phase"] = "day"
+    game["votes"] = {}
+
+    alive = alive_players(game)
+
+    markup = types.InlineKeyboardMarkup(row_width=2)
+
+    for uid, player in alive.items():
+        markup.add(
+            types.InlineKeyboardButton(
+                player["name"],
+                callback_data=f"vote:{chat_id}:{uid}"
+            )
+        )
+
+    bot.send_message(
+        chat_id,
+        "☀️ **KUN BOSHLANDI!**\n\n"
+        "Gumondor o‘yinchini tanlang.\n"
+        "Ovoz berish uchun tugmalardan foydalaning.",
+        reply_markup=markup,
+        parse_mode="Markdown"
     )
 
-    players = cursor.fetchall()
+    timer = threading.Timer(
+        60,
+        resolve_votes,
+        args=[chat_id]
+    )
+    timer.daemon = True
+    timer.start()
 
-    if len(players) < 2:
-        bot.reply_to(
-            message,
-            "❌ Kamida 2 ta o'yinchi kerak!"
+
+@bot.callback_query_handler(
+    func=lambda c: c.data.startswith("vote:")
+)
+def vote_player(call):
+    parts = call.data.split(":")
+    chat_id = int(parts[1])
+    target_id = int(parts[2])
+
+    game = mafia_games.get(chat_id)
+
+    if not game or game.get("phase") != "day":
+        bot.answer_callback_query(
+            call.id,
+            "Ovoz berish tugagan!"
         )
         return
 
-    winner = random.choice(players)
+    voter_id = call.from_user.id
 
-    bot.reply_to(
-        message,
-        f"🎡 SHISHA AYLANDI!\n\n"
-        f"🔥 Tanlangan o'yinchi:\n"
-        f"👤 {winner[0]}"
+    voter = game["players"].get(voter_id)
+    target = game["players"].get(target_id)
+
+    if not voter or not voter["alive"]:
+        bot.answer_callback_query(
+            call.id,
+            "Siz ovoz bera olmaysiz!"
+        )
+        return
+
+    if not target or not target["alive"]:
+        bot.answer_callback_query(
+            call.id,
+            "Bu o‘yinchi faol emas!"
+        )
+        return
+
+    game["votes"][voter_id] = target_id
+
+    bot.answer_callback_query(
+        call.id,
+        "Ovozingiz qabul qilindi! ✅"
     )
 
 
-@bot.message_handler(commands=["newgame"])
-def new_game(message):
+# =========================
+# OVOZ NATIJASI
+# =========================
+
+def resolve_votes(chat_id):
+    game = mafia_games.get(chat_id)
+
+    if not game or game.get("phase") != "day":
+        return
+
+    votes = game["votes"]
+
+    if not votes:
+        bot.send_message(
+            chat_id,
+            "🗳 Hech kim ovoz bermadi.\n"
+            "Hech kim o‘yindan chiqarilmadi."
+        )
+        start_night(chat_id)
+        return
+
+    counts = {}
+
+    for target_id in votes.values():
+        counts[target_id] = counts.get(target_id, 0) + 1
+
+    highest = max(counts.values())
+    winners = [
+        uid for uid, count in counts.items()
+        if count == highest
+    ]
+
+    if len(winners) != 1:
+        bot.send_message(
+            chat_id,
+            "🤝 Ovozlar teng bo‘ldi!\n"
+            "Hech kim o‘yindan chiqarilmadi."
+        )
+    else:
+        target_id = winners[0]
+        target = game["players"].get(target_id)
+
+        if target and target["alive"]:
+            target["alive"] = False
+
+            bot.send_message(
+                chat_id,
+                f"🗳 Ovoz berish yakunlandi!\n\n"
+                f"❌ {target['name']} o‘yindan chiqarildi."
+            )
+
+    if check_winner(chat_id):
+        return
+
+    start_night(chat_id)
+
+
+# =========================
+# ADMIN PANELI
+# =========================
+
+@bot.message_handler(commands=["panel"])
+def admin_panel(message):
     if message.chat.type != "private":
-        cursor.execute(
-            "DELETE FROM players WHERE chat_id=?",
-            (message.chat.id,)
-        )
-        db.commit()
+        return
 
-        bot.reply_to(
-            message,
-            "🎡 YANGI O'YIN BOSHLANDI!\n\n"
-            "Qo'shilish uchun /join yozing."
-        )
-    else:
-        bot.reply_to(
-            message,
-            "Bu buyruq guruhda ishlaydi."
-        )
+    if message.from_user.id != OWNER_ID:
+        bot.reply_to(message, "❌ Bu panel faqat admin uchun.")
+        return
+
+    active = sum(
+        1 for game in mafia_games.values()
+        if game["status"] != "finished"
+    )
+
+    bot.send_message(
+        message.chat.id,
+        "👑 **ADMIN PANEL**\n\n"
+        f"🎮 Faol o‘yinlar: {active}\n"
+        f"📋 Jami xonalar: {len(mafia_games)}\n\n"
+        "Guruhdagi o‘yinni to‘xtatish uchun:\n"
+        "/stopall",
+        parse_mode="Markdown"
+    )
+
+
+@bot.message_handler(commands=["stopall"])
+def stop_all(message):
+    if message.chat.type != "private":
+        return
+
+    if message.from_user.id != OWNER_ID:
+        bot.reply_to(message, "❌ Ruxsat yo‘q.")
+        return
+
+    stopped = 0
+
+    for chat_id, game in list(mafia_games.items()):
+        if game["status"] != "finished":
+            game["status"] = "finished"
+            stopped += 1
+
+            try:
+                bot.send_message(
+                    chat_id,
+                    "⛔ Admin barcha o‘yinlarni to‘xtatdi."
+                )
+            except Exception:
+                pass
+
+    bot.send_message(
+        message.chat.id,
+        f"✅ To‘xtatilgan o‘yinlar: {stopped}"
+    )
 
 
 # =========================
-# ISHGA TUSHIRISH
+# BOTNI ISHGA TUSHIRISH
 # =========================
 
-print("BOT ISHGA TUSHDI!")
+print("MAFIYA BOT ISHGA TUSHDI!")
 
-bot.infinity_polling()
-
-    
+bot.infinity_polling(
+    skip_pending=True,
+    timeout=30,
+    long_polling_timeout=30
+)
