@@ -481,4 +481,114 @@ def new_game(message):
 # BOTNI ISHGA TUSHIRISH
 print("BOT ISHGA TUSHDI!")
 
+# 🎰 BON SLOT
+
+import random
+
+@bot.message_handler(commands=["slot"])
+def slot_menu(message):
+    register_user(message.from_user)
+
+    markup = types.InlineKeyboardMarkup()
+    markup.add(
+        types.InlineKeyboardButton(
+            "🎰 AYLANtirish — 10 BON",
+            callback_data="bon_slot"
+        )
+    )
+
+    bot.send_message(
+        message.chat.id,
+        "🎰 BON SLOT\n\n"
+        "🍒🍒🍒 — 100 BON\n"
+        "⭐⭐⭐ — 200 BON\n"
+        "💎💎💎 — 500 BON\n"
+        "2 ta bir xil — 20 BON\n\n"
+        "Aylantirish narxi: 10 BON",
+        reply_markup=markup
+    )
+
+
+@bot.callback_query_handler(func=lambda call: call.data == "bon_slot")
+def play_slot(call):
+    user_id = call.from_user.id
+
+    register_user(call.from_user)
+
+    cursor.execute(
+        "SELECT bon FROM users WHERE user_id=?",
+        (user_id,)
+    )
+
+    result = cursor.fetchone()
+    balance = result[0] if result else 0
+
+    if balance < 10:
+        bot.answer_callback_query(
+            call.id,
+            "❌ Sizda 10 BON yetarli emas!",
+            show_alert=True
+        )
+        return
+
+    cursor.execute(
+        "UPDATE users SET bon=bon-10 WHERE user_id=? AND bon>=10",
+        (user_id,)
+    )
+    db.commit()
+
+    symbols = ["🍒", "⭐", "💎", "🍋", "7️⃣"]
+
+    a = random.choice(symbols)
+    b = random.choice(symbols)
+    c = random.choice(symbols)
+
+    result_text = f"{a} | {b} | {c}"
+
+    reward = 0
+
+    if a == b == c:
+        if a == "🍒":
+            reward = 100
+        elif a == "⭐":
+            reward = 200
+        elif a == "💎":
+            reward = 500
+        else:
+            reward = 50
+
+    elif a == b or a == c or b == c:
+        reward = 20
+
+    if reward > 0:
+        cursor.execute(
+            "UPDATE users SET bon=bon+? WHERE user_id=?",
+            (reward, user_id)
+        )
+        db.commit()
+
+    cursor.execute(
+        "SELECT bon FROM users WHERE user_id=?",
+        (user_id,)
+    )
+
+    new_balance = cursor.fetchone()[0]
+
+    bot.answer_callback_query(call.id)
+
+    bot.edit_message_text(
+        f"🎰 BON SLOT\n\n"
+        f"{result_text}\n\n"
+        f"💰 Yutuq: {reward} BON\n"
+        f"💳 Balans: {new_balance} BON",
+        call.message.chat.id,
+        call.message.message_id,
+        reply_markup=types.InlineKeyboardMarkup().add(
+            types.InlineKeyboardButton(
+                "🎰 YANA AYLANТIRISH",
+                callback_data="bon_slot"
+            )
+        )
+    )
+
 bot.infinity_polling(skip_pending=True)
